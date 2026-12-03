@@ -102,14 +102,39 @@ const contributors: Record<string, Contributor> = {
   mime_type: (agg, def) => intersectMime(agg, def.mime),
 };
 
-export function aggregateChecks<N extends Bound = Bound>(schema: schemas.$ZodType): CheckAggregate<N> {
+export function aggregateChecks<N extends Bound = Bound>(
+  schema: schemas.$ZodType,
+  io?: "input" | "output"
+): CheckAggregate<N> {
   const agg: CheckAggregate = {};
   const def = schema._zod.def;
   // a format schema is its own first check, same rule as $ZodType init
   const list: checks.$ZodCheck[] = schema._zod.traits.has("$ZodCheck")
     ? [schema as unknown as checks.$ZodCheck, ...(def.checks ?? [])]
     : (def.checks ?? []);
-  for (const ch of list) contributors[ch._zod.def.check]?.(agg, ch._zod.def, ch);
+
+  // overwrite mutates value in order, partitioning input checks (before first) from output checks (after last)
+  let start = 0;
+  let end = list.length;
+  if (io === "input") {
+    for (let i = 0; i < list.length; i++) {
+      if (list[i]!._zod.def.check === "overwrite") {
+        end = i;
+        break;
+      }
+    }
+  } else if (io === "output") {
+    for (let i = list.length - 1; i >= 0; i--) {
+      if (list[i]!._zod.def.check === "overwrite") {
+        start = i + 1;
+        break;
+      }
+    }
+  }
+  for (let i = start; i < end; i++) {
+    const ch = list[i]!;
+    contributors[ch._zod.def.check]?.(agg, ch._zod.def, ch);
+  }
 
   // reconcile with the bag so third-party onattach contributions still land; first-party residue is never tighter than the fold, so merging it back is idempotent for one and additive for the other
   const bag = schema._zod.bag as Omit<CheckAggregate, "multipleOf"> & { multipleOf?: number };
@@ -147,7 +172,7 @@ const exactPattern = (p: RegExp): RegExp => exactPatterns.get(p) ?? p;
 export const stringProcessor: Processor<schemas.$ZodString> = (schema, ctx, _json, _params) => {
   const json = _json as JSONSchema.StringSchema;
   json.type = "string";
-  const { minimum, maximum, format, patterns, contentEncoding, laxFormat } = aggregateChecks(schema);
+  const { minimum, maximum, format, patterns, contentEncoding, laxFormat } = aggregateChecks(schema, ctx.io);
   if (typeof minimum === "number") json.minLength = minimum;
   if (typeof maximum === "number") json.maxLength = maximum;
   // custom pattern overrides format
@@ -179,7 +204,10 @@ export const stringProcessor: Processor<schemas.$ZodString> = (schema, ctx, _jso
 
 export const numberProcessor: Processor<schemas.$ZodNumber> = (schema, ctx, _json, params) => {
   const json = _json as JSONSchema.NumberSchema | JSONSchema.IntegerSchema;
-  const { minimum, maximum, multipleOf, exclusiveMaximum, exclusiveMinimum, isInt } = aggregateChecks<number>(schema);
+  const { minimum, maximum, multipleOf, exclusiveMaximum, exclusiveMinimum, isInt } = aggregateChecks<number>(
+    schema,
+    ctx.io
+  );
   json.type = isInt ? "integer" : "number";
 
   // when both minimum and exclusiveMinimum exist, pick the more restrictive one
@@ -349,13 +377,13 @@ export const templateLiteralProcessor: Processor<schemas.$ZodTemplateLiteral> = 
   _json.pattern = pattern.source;
 };
 
-export const fileProcessor: Processor<schemas.$ZodFile> = (schema, _ctx, json, _params) => {
+export const fileProcessor: Processor<schemas.$ZodFile> = (schema, ctx, json, _params) => {
   const _json = json as JSONSchema.StringSchema;
   _json.type = "string";
   _json.format = "binary";
   _json.contentEncoding = "binary";
 
-  const { minimum, maximum, mime } = aggregateChecks<number>(schema);
+  const { minimum, maximum, mime } = aggregateChecks<number>(schema, ctx.io);
   if (minimum !== undefined) _json.minLength = minimum;
   if (maximum !== undefined) _json.maxLength = maximum;
   if (!mime) return;
@@ -395,7 +423,7 @@ export const setProcessor: Processor<schemas.$ZodSet> = (schema, ctx, json, para
 export const arrayProcessor: Processor<schemas.$ZodArray> = (schema, ctx, _json, params) => {
   const json = _json as JSONSchema.ArraySchema;
   const def = schema._zod.def as schemas.$ZodArrayDef;
-  const { minimum, maximum } = aggregateChecks(schema);
+  const { minimum, maximum } = aggregateChecks(schema, ctx.io);
   if (typeof minimum === "number") json.minItems = minimum;
   if (typeof maximum === "number") json.maxItems = maximum;
 
@@ -592,7 +620,7 @@ export const tupleProcessor: Processor<schemas.$ZodTuple> = (schema, ctx, _json,
   }
 
   // explicit user-defined length checks take precedence
-  const { minimum, maximum } = aggregateChecks(schema);
+  const { minimum, maximum } = aggregateChecks(schema, ctx.io);
   if (typeof minimum === "number") json.minItems = minimum;
   if (typeof maximum === "number") json.maxItems = maximum;
 };
@@ -683,7 +711,7 @@ export const recordProcessor: Processor<schemas.$ZodRecord> = (schema, ctx, _jso
 
   // For looseRecord with regex patterns, use patternProperties. This correctly represents "only validate keys matching the pattern" semantics and composes well with allOf (intersections)
   const keyType = def.keyType as schemas.$ZodTypes;
-  const patterns = aggregateChecks(keyType).patterns;
+  const patterns = aggregateChecks(keyType, ctx.io).patterns;
 
   if (def.mode === "loose" && patterns && patterns.size > 0) {
     // Use patternProperties for looseRecord with regex patterns

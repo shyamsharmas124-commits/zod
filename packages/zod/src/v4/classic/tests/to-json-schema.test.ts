@@ -4874,3 +4874,79 @@ test("currency code", () => {
     pattern: z.regexes.currencyCode.source,
   });
 });
+
+test("checks partitioned around overwrite transforms (#6784)", () => {
+  const s = "https://json-schema.org/draft/2020-12/schema";
+
+  const minTrim = z.string().min(5).trim();
+  expect(z.toJSONSchema(minTrim, { io: "input" })).toEqual({ $schema: s, type: "string", minLength: 5 });
+  expect(z.toJSONSchema(minTrim, { io: "output" })).toEqual({ $schema: s, type: "string" });
+
+  const trimMax = z.string().trim().max(3);
+  expect(z.toJSONSchema(trimMax, { io: "input" })).toEqual({ $schema: s, type: "string" });
+  expect(z.toJSONSchema(trimMax, { io: "output" })).toEqual({ $schema: s, type: "string", maxLength: 3 });
+
+  const mixed = z
+    .string()
+    .regex(/^[A-Z]+$/)
+    .min(4)
+    .normalize("NFC")
+    .max(8)
+    .toLowerCase()
+    .regex(/^[a-z]+$/);
+  expect(z.toJSONSchema(mixed, { io: "input" })).toEqual({
+    $schema: s,
+    type: "string",
+    minLength: 4,
+    pattern: "^[A-Z]+$",
+  });
+  expect(z.toJSONSchema(mixed, { io: "output" })).toEqual({
+    $schema: s,
+    type: "string",
+    pattern: "^[a-z]+$",
+  });
+
+  const emailSplit = z.email().overwrite((v) => v.split("@")[0]!);
+  expect(z.toJSONSchema(emailSplit, { io: "input" }).format).toBe("email");
+  expect(z.toJSONSchema(emailSplit, { io: "output" })).toEqual({ $schema: s, type: "string" });
+
+  const num = z
+    .number()
+    .int()
+    .max(10)
+    .overwrite((x) => x * 2)
+    .min(0);
+  expect(z.toJSONSchema(num, { io: "input" })).toEqual({
+    $schema: s,
+    type: "integer",
+    minimum: Number.MIN_SAFE_INTEGER,
+    maximum: 10,
+  });
+  expect(z.toJSONSchema(num, { io: "output" })).toEqual({ $schema: s, type: "number", minimum: 0 });
+
+  const arr = z
+    .array(z.string())
+    .min(3)
+    .overwrite((a) => a.slice(0, 2));
+  expect(z.toJSONSchema(arr, { io: "input" })).toEqual({
+    $schema: s,
+    type: "array",
+    items: { type: "string" },
+    minItems: 3,
+  });
+  expect(z.toJSONSchema(arr, { io: "output" })).toEqual({ $schema: s, type: "array", items: { type: "string" } });
+
+  const bounded = z.string().min(5).toUpperCase().max(10);
+  expect(bounded["~standard"].jsonSchema.input({ target: "draft-2020-12" })).toEqual({
+    $schema: s,
+    type: "string",
+    minLength: 5,
+  });
+  expect(bounded["~standard"].jsonSchema.output({ target: "draft-2020-12" })).toEqual({
+    $schema: s,
+    type: "string",
+    maxLength: 10,
+  });
+  expect(bounded.minLength).toBe(5);
+  expect(bounded.maxLength).toBe(10);
+});
